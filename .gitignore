@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.playwright-cli/
+term.yml
+chair_spot.json
+.env
