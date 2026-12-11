@@ -27,6 +27,14 @@
 #        python g1_tekens.py --webcam                             eerst testen met je laptopcamera
 #    Druk op q in het videovenster om te stoppen.
 #
+# 3. Op je laptop, via de website-API (https://robotics.dinno.be/api.html):
+#        pip install mediapipe opencv-python numpy
+#        python g1_tekens.py --session JS754D
+#    Open eerst de G1-simulator met die sessiecode en houd zijn venster zichtbaar.
+#    De tekens komen uit je laptopcamera (--cam 1 voor een andere camera, --robot-camera
+#    voor het camerabeeld van de sessie); de gebaren gaan naar de simulator, en naar de
+#    echte G1 als de simulatorpagina met hem verbonden is (kaart "Real G1").
+#
 # De robot moet al STAAN (lock stand 4 of walk 200) voor je start: gebaren werken niet
 # als hij zit. Het script stuurt alleen armgebaren, nooit een andere modus.
 import json
@@ -514,6 +522,7 @@ if not IN_SIM:
 
     import cv2
     import mediapipe as mp
+    import numpy as np
     from mediapipe.tasks import python as mp_tasks
     from mediapipe.tasks.python import vision
 
@@ -603,6 +612,118 @@ if not IN_SIM:
         def close(self):
             self.cap.release()
 
+    class Session:
+        """Via de website-API van de simulator (https://robotics.dinno.be/api.html): het
+        camerabeeld komt van de laptopcamera (of van de sessie, met --robot-camera), de
+        gebaren gaan naar de open simulatorpagina met die sessiecode. Is die pagina verbonden
+        met de echte G1 (kaart "Real G1"), dan doet de echte robot het gebaar ook."""
+
+        API = "https://robotics.dinno.be/api/index.php"
+
+        def __init__(self, code, cam_index, robot_camera):
+            self.code = code.strip().upper()
+            self.robot_camera = robot_camera
+            self.error = None
+            self.next = 0
+            self.cap = None
+            try:
+                state = self._get("state", since=0)
+            except Exception as e:
+                self.error = RuntimeError(f"website-API niet bereikbaar ({e})")
+                return
+            if not state.get("active"):
+                self.error = RuntimeError(f"sessie {self.code} niet actief: open de simulator met die code"
+                                          " en houd het venster zichtbaar")
+                return
+            self.next = state.get("next", 0)
+            robot_id = (state.get("info") or {}).get("robot")
+            if robot_id != "g1":
+                self.error = RuntimeError(f"sessie {self.code} is geen G1 maar '{robot_id}'")
+                return
+            real = self._real(state)
+            print(f"verbonden met sessie {self.code} (G1-simulator)"
+                  + (f", ook met de echte G1 ({real.get('ip')}, doel: {real.get('target')})" if self._real_on(real) else ""))
+            if not robot_camera:
+                self.cap = cv2.VideoCapture(cam_index)
+                if not self.cap.isOpened():
+                    self.error = RuntimeError("geen webcam gevonden")
+
+        def _get(self, r, **query):
+            q = "&".join(f"{k}={v}" for k, v in query.items())
+            url = f"{self.API}?r={r}&session={self.code}" + (f"&{q}" if q else "")
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                return json.loads(resp.read()) if r != "frame" else resp.read()
+
+        def _post(self, body):
+            req = urllib.request.Request(f"{self.API}?r=command&session={self.code}",
+                                         data=json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read())
+
+        @staticmethod
+        def _real(state):
+            return ((state.get("obs") or {}).get("extra") or {}).get("real") or {}
+
+        @staticmethod
+        def _real_on(real):
+            return real.get("connected") and real.get("target") in ("both", "real")
+
+        def read(self):
+            if self.cap is not None:
+                ok, img = self.cap.read()
+                return cv2.flip(img, 1) if ok else None           # spiegelbeeld, zoals een spiegel
+            try:
+                jpeg = self._get("frame", fps=10, width=640)
+            except Exception:                                     # 404: nog geen beeld
+                return None
+            return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+
+        def gesture(self, data):
+            """Stuur het armgebaar via de API; geeft de antwoordcode (0 = goed). Is de echte G1
+            verbonden, dan telt zijn antwoord (uit obs.extra.real.last), anders dat van de simulator."""
+            try:
+                before = self._real(self._get("state", since=self.next)).get("last")
+                self._post({"action": {"webrtc": {"topic": ARM_TOPIC, "api_id": 7106,
+                                                  "parameter": {"data": data}}}})
+            except Exception as e:
+                print(f"  -> gebaar {data}: niet verstuurd ({e})")
+                return None
+            sim_code, end = None, time.monotonic() + ANSWER_WAIT
+            while time.monotonic() < end:
+                try:
+                    state = self._get("state", since=self.next)
+                except Exception:
+                    time.sleep(0.2)
+                    continue
+                self.next = state.get("next", self.next)
+                for ev in state.get("events") or []:
+                    if ev.get("type") == "webrtc" and ev.get("api_id") == 7106:
+                        sim_code = ev.get("code")
+                real = self._real(state)
+                if not self._real_on(real):
+                    if sim_code is not None:
+                        print(f"  -> gebaar {data}, antwoord van de simulator: code {sim_code}")
+                        return sim_code
+                else:
+                    last = real.get("last") or []
+                    if last != before and last and last[0].get("api_id") == 7106:
+                        code = last[0].get("code")
+                        extra = f" ({last[0]['data']})" if last[0].get("data") else ""
+                        print(f"  -> gebaar {data}, echte G1: code {code}{extra}"
+                              + (f" | simulator: code {sim_code}" if sim_code is not None else ""))
+                        return code
+                time.sleep(0.15)
+            if sim_code is not None:
+                print(f"  -> gebaar {data}, simulator: code {sim_code}; echte G1: geen antwoord in {ANSWER_WAIT:.0f} s")
+                return -1
+            print(f"  -> gebaar {data}: geen antwoord in {ANSWER_WAIT:.0f} s (simulatorvenster zichtbaar?)")
+            return -1
+
+        def close(self):
+            if self.cap is not None:
+                self.cap.release()
+
     def draw(img, points, react):
         h, w = img.shape[:2]
         for x, y, vis in points or []:
@@ -618,6 +739,10 @@ if not IN_SIM:
                         help="AES-128-sleutel, nodig vanaf G1-firmware 1.5.1")
         ap.add_argument("--ap", action="store_true", help="verbinden via de eigen wifi (hotspot) van de robot")
         ap.add_argument("--webcam", nargs="?", const=0, type=int, help="testen met de laptopcamera, zonder robot")
+        ap.add_argument("--session", help="sessiecode van de simulator (website-API, robotics.dinno.be/api.html)")
+        ap.add_argument("--cam", type=int, default=0, help="met --session: nummer van de laptopcamera (standaard 0)")
+        ap.add_argument("--robot-camera", action="store_true",
+                        help="met --session: het camerabeeld van de sessie gebruiken in plaats van de laptopcamera")
         args = ap.parse_args()
 
         pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
@@ -627,7 +752,12 @@ if not IN_SIM:
             base_options=mp_tasks.BaseOptions(model_asset_path=model("gesture_recognizer.task")),
             running_mode=vision.RunningMode.VIDEO, num_hands=2))
 
-        source = Webcam(args.webcam) if args.webcam is not None else Robot(args.ip, args.key, args.ap)
+        if args.session:
+            source = Session(args.session, args.cam, args.robot_camera)
+        elif args.webcam is not None:
+            source = Webcam(args.webcam)
+        else:
+            source = Robot(args.ip, args.key, args.ap)
         react = Reaction(source.gesture, time.sleep)
 
         t0 = time.monotonic()
@@ -657,11 +787,11 @@ if not IN_SIM:
                 if pose_result.pose_landmarks:
                     lm = pose_result.pose_landmarks[0]
                     points = [(q.x, q.y, q.visibility) for q in lm]            # alle 33 punten
-                hands = [(cats[0].category_name, cats[0].score,                  # per hand: gebaar + pols
-                          gesture_result.hand_landmarks[i][0].x, gesture_result.hand_landmarks[i][0].y)
-                         for i, cats in enumerate(gesture_result.gestures)]
+                hand_signs = [(cats[0].category_name, cats[0].score,             # per hand: gebaar + pols
+                               gesture_result.hand_landmarks[i][0].x, gesture_result.hand_landmarks[i][0].y)
+                              for i, cats in enumerate(gesture_result.gestures)]
 
-                react.step(read_sign(points, hands), time.monotonic())
+                react.step(read_sign(points, hand_signs), time.monotonic())
                 draw(img, points, react)
                 cv2.imshow("G1 tekens (q = stoppen)", img)
                 if cv2.waitKey(1) & 0xFF == ord("q"):

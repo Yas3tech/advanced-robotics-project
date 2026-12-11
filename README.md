@@ -87,6 +87,18 @@ python g1_tekens.py --ap                              via de eigen wifi-hotspot 
 
 Druk op `q` in het videovenster om te stoppen. Het script stuurt alleen armgebaren, nooit een andere modus.
 
+**Op de laptop, via de website-API** (<https://robotics.dinno.be/api.html>)
+
+Open de G1-simulator vanaf de API-pagina (*Open simulator*), noteer de sessiecode en houd het simulatorvenster zichtbaar. Dan:
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install mediapipe opencv-python numpy
+.venv\Scripts\python g1_tekens.py --session <SESSIECODE>
+```
+
+De tekens komen uit de laptopcamera (`--cam 1` voor een andere camera, `--robot-camera` voor het camerabeeld van de sessie). De gebaren gaan via de API naar de simulator, en ook naar de echte G1 als de simulatorpagina met hem verbonden is (kaart *Real G1*). Een eigen `.venv` vermijdt conflicten met andere pakketten (bv. TensorFlow en protobuf).
+
 ---
 
 ## 2. Choreografie "De vier bakens" — `technopolis_show.py`

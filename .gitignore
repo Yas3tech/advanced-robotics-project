@@ -4,3 +4,5 @@ __pycache__/
 term.yml
 chair_spot.json
 .env
+.venv/
+*.task
